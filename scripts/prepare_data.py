@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""آماده‌سازی داده سیمرغ ۱ بیرون از کولب؛ خروجی: simorgh1_data.jsonl
-منابع و لایسنس‌ها در docs/02-data.md و ATTRIBUTION.md آمده است."""
+"""آماده‌سازی بخش گفت‌وگوی دادهٔ سیمرغ ۱ بیرون از کولب؛ خروجی: simorgh1_data.jsonl
+ترکیب کامل ۱۱٬۱۴۰ نمونه‌ای (انگلیسی، ابزار/ایجنتیک و استدلال) در نوت‌بوک کولب ساخته می‌شود؛ منابع و لایسنس‌ها در docs/02-data.md و ATTRIBUTION.md آمده است."""
 import re, hashlib, random, json
 from datasets import load_dataset
 
-CAPS = {"jibay": 5000, "aya": 1800, "gsm8k": 600, "delora": 400}
+CAPS = {"jibay": 3500, "aya": 1200, "gsm8k": 600, "delora": 300}
 seen, examples = set(), []
 
 def clean(t):

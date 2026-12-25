@@ -16,6 +16,15 @@
   https://huggingface.co/datasets/openai/gsm8k
 - `xlelords/delora` — لایسنس Apache-2.0.
   https://huggingface.co/datasets/xlelords/delora
+- `HuggingFaceH4/ultrachat_200k` — لایسنس MIT؛ برای حفظ انگلیسی قوی.
+  https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k
+- `NousResearch/hermes-function-calling-v1` — لایسنس Apache-2.0؛ ابزار و ایجنتیک انگلیسی.
+  https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1
+- `Team-ACE/ToolACE` — لایسنس Apache-2.0؛ APIهای متنوع و کار چندمرحله‌ای با ابزار.
+  https://huggingface.co/datasets/Team-ACE/ToolACE
+- `project-numina/NuminaMath-CoT` — لایسنس Apache-2.0؛ استدلال قدم‌به‌قدم.
+  https://huggingface.co/datasets/project-numina/NuminaMath-CoT
+- نمونه‌های ابزار و ایجنت فارسی (`scripts/simorgh_upgrade_data.py`) دست‌ساز همین پروژه‌اند، چون دیتاست آزاد فارسی ابزار عملاً وجود ندارد.
 - نمونه‌های هویت سیمرغ (`data/identity_fa.jsonl`) دست‌نویس همین پروژه‌اند.
 
 ## ابزارها
