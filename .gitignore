@@ -1,0 +1,5 @@
+*.gguf
+*.safetensors
+outputs/
+__pycache__/
+.ipynb_checkpoints/
