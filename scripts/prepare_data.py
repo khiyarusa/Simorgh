@@ -3,6 +3,7 @@
 ترکیب کامل ۱۱٬۱۴۰ نمونه‌ای (انگلیسی، ابزار/ایجنتیک و استدلال) در نوت‌بوک کولب ساخته می‌شود؛ منابع و لایسنس‌ها در docs/02-data.md و ATTRIBUTION.md آمده است."""
 import re, hashlib, random, json
 from datasets import load_dataset
+from simorgh_upgrade_data import load_jibay, load_aya_fa
 
 CAPS = {"jibay": 3500, "aya": 1200, "gsm8k": 600, "delora": 300}
 seen, examples = set(), []
@@ -30,24 +31,16 @@ def add(user, assistant, source, min_fa=0.0):
 
 def main():
     random.seed(42)
-    pat = re.compile(r"<\[role_(system|user|assistant)\]>\s*(.*?)(?=<\[role_|$)", re.S)
+    # Jibay: only split is "data" and the repo is one .txt of JCF blocks;
+    # load_jibay downloads and parses the full file (see simorgh_upgrade_data).
     n0 = len(examples)
-    for row in load_dataset("JibayAi/jibay_jcf_base", split="train", streaming=True).shuffle(seed=42, buffer_size=10000):
-        if len(examples) - n0 >= CAPS["jibay"]:
-            break
-        turns = pat.findall(row.get("text", ""))
-        u = [t for r, t in turns if r == "user"]
-        a = [t for r, t in turns if r == "assistant"]
-        if u and a:
-            add(u[0], a[0], "jibay", min_fa=0.35)
+    for u, a in load_jibay(CAPS["jibay"]):
+        add(u, a, "jibay", min_fa=0.35)
     print("jibay", len(examples) - n0)
+    # Aya Persian rows: language="Iranian Persian", language_code="pes".
     n0 = len(examples)
-    for row in load_dataset("CohereLabs/aya_dataset", split="train", streaming=True).shuffle(seed=42, buffer_size=10000):
-        if len(examples) - n0 >= CAPS["aya"]:
-            break
-        lang = str(row.get("language", "")).lower()
-        if lang.startswith("pers") or lang in ("fa", "fas"):
-            add(row.get("inputs", ""), row.get("targets", ""), "aya", min_fa=0.3)
+    for u, a in load_aya_fa(CAPS["aya"]):
+        add(u, a, "aya", min_fa=0.3)
     print("aya", len(examples) - n0)
     n0 = len(examples)
     for row in load_dataset("openai/gsm8k", "main", split="train").shuffle(seed=42):

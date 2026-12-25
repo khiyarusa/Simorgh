@@ -239,6 +239,340 @@ def score_numeric(text, expected):
     return {"pass": bool(nums) and abs(float(nums[-1]) - float(expected)) < 1e-6,
             "found": nums[-1] if nums else None}
 
+# ------------------------------------------------- external dataset loaders
+# Fixed 2026-12-26 after the first Colab run returned 0 for these sources:
+# - Jibay: only split is "data" (not "train") and the repo is ONE .txt file
+#   (175 MB) of JCF blocks; load_dataset yields one line per row, so a whole
+#   conversation never appears in a single row. Download the file and parse
+#   user/assistant blocks from the full text.
+# - Aya: Persian rows are language="Iranian Persian", language_code="pes"
+#   (1,578 train rows); filtering language startswith "pers"/"fa"/"fas"
+#   matched nothing.
+# - Hermes: tools inside <tools> are a JSON *array* on one line, not one
+#   JSON object per line, so line parsing found no tools; also keeping the
+#   first 6 full schemas + long conversations exceeded the char budget.
+# - ToolACE: first 6 full schemas + multi-turn conversations exceeded the
+#   char budget, and many function names contain spaces (e.g. "Market
+#   Trends API"), which the pythonic-call parser could not parse.
+# Loaders below parse the real structures, keep only the tools actually
+# called (+1 distractor), slim schemas and truncate tool results so
+# examples fit the 1024-token sequence.
+
+import ast as _ast
+import hashlib as _hashlib
+
+_TOOL_SYS_EN = ("You are Simorgh, a helpful assistant. Use tools when "
+                "needed; answer in the user's language.")
+_MAX_EXAMPLE_CHARS = 3800
+
+
+def _clean_fa(t):
+    return re.sub(r"\s+", " ", (t or "").replace("ي", "ی")
+                  .replace("ك", "ک")).strip()
+
+
+def _fa_ratio(t):
+    return sum(1 for c in t if "\u0600" <= c <= "\u06ff") / max(len(t), 1)
+
+
+def _pair_ok(user, assistant, min_fa, seen):
+    user, assistant = _clean_fa(user), (assistant or "").strip()
+    if not (8 <= len(user) <= 1500 and 8 <= len(assistant) <= 3000):
+        return None
+    if _fa_ratio(user + assistant) < min_fa:
+        return None
+    if assistant.startswith("<think>"):
+        return None
+    if "jibay" in assistant.lower() or "جیبای" in assistant:
+        return None
+    h = _hashlib.md5((user + "|" + assistant).encode()).hexdigest()
+    if h in seen:
+        return None
+    seen.add(h)
+    return user, assistant
+
+
+def parse_jibay_text(text):
+    """Yield (user, assistant) pairs from the full JCF text file."""
+    pat = re.compile(
+        r"<\[role_user\]>\s*(.*?)\s*<\[role_user_end\]>\s*"
+        r"<\[role_assistant\]>\s*(.*?)\s*<\[role_assistant_end\]>", re.S)
+    for user, assistant in pat.findall(text or ""):
+        yield user, assistant
+
+
+def load_jibay(cap=3500, seed=42):
+    """JibayAi/jibay_jcf_base (MIT): download dataset_jibay_jcf.txt (the
+    only data file; split name is "data") and parse JCF blocks."""
+    from huggingface_hub import hf_hub_download
+    path = hf_hub_download("JibayAi/jibay_jcf_base",
+                           "dataset_jibay_jcf.txt", repo_type="dataset")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        pairs = list(parse_jibay_text(f.read()))
+    random.Random(seed).shuffle(pairs)
+    seen, out = set(), []
+    for user, assistant in pairs:
+        ok = _pair_ok(user, assistant, 0.35, seen)
+        if ok:
+            out.append(ok)
+            if len(out) >= cap:
+                break
+    return out
+
+
+def is_aya_persian(row):
+    return (str(row.get("language_code", "")).lower() == "pes"
+            or "persian" in str(row.get("language", "")).lower())
+
+
+def load_aya_fa(cap=1200, seed=42):
+    """CohereLabs/aya_dataset (Apache-2.0): Persian = language_code "pes"
+    / language "Iranian Persian" (1,578 train rows). Stream and filter on
+    the real values; stop as soon as the cap is reached."""
+    from datasets import load_dataset
+    # Non-streaming: Persian is only 1,578 of 202,362 rows, so filtering
+    # after a full download (137 MB parquet) is far faster than streaming.
+    ds = load_dataset("CohereLabs/aya_dataset", split="train").shuffle(
+        seed=seed)
+    seen, out = set(), []
+    for row in ds:
+        if not is_aya_persian(row):
+            continue
+        ok = _pair_ok(row.get("inputs", ""), row.get("targets", ""),
+                      0.3, seen)
+        if ok:
+            out.append(ok)
+            if len(out) >= cap:
+                break
+    return out
+
+
+def _sanitize_tool_name(name):
+    name = re.sub(r"[^0-9a-zA-Z_]+", "_", str(name or "")).strip("_")
+    return name or "tool"
+
+
+def _slim_tool(tool):
+    fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+    params = fn.get("parameters") or {}
+    props = {}
+    for key, spec in (params.get("properties") or {}).items():
+        spec = spec if isinstance(spec, dict) else {}
+        slim = {"type": spec.get("type", "string")}
+        if slim["type"] == "dict":
+            slim["type"] = "object"
+        if "enum" in spec:
+            slim["enum"] = spec["enum"][:8]
+        if isinstance(spec.get("items"), dict):
+            slim["items"] = {"type": spec["items"].get("type", "string")}
+        props[key] = slim
+    required = params.get("required") or fn.get("required") or []
+    return {"type": "function", "function": {
+        "name": _sanitize_tool_name(fn.get("name")),
+        "description": str(fn.get("description", ""))[:160],
+        "parameters": {"type": "object", "properties": props,
+                       "required": [r for r in required if r in props]}}}
+
+
+def _keep_used_tools(tools, msgs):
+    used = []
+    for m in msgs:
+        for c in m.get("tool_calls", []) or []:
+            if c["function"]["name"] not in used:
+                used.append(c["function"]["name"])
+    slim = [_slim_tool(t) for t in tools]
+    keep = [t for t in slim if t["function"]["name"] in used]
+    distract = [t for t in slim if t["function"]["name"] not in used][:1]
+    return keep + distract
+
+
+def _example_fits(msgs, tools):
+    return (len(json.dumps(msgs, ensure_ascii=False))
+            + len(json.dumps(tools or [], ensure_ascii=False))
+            <= _MAX_EXAMPLE_CHARS)
+
+
+def _trunc(text, limit):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def parse_hermes_tools(system_text):
+    """Hermes <tools> holds a JSON array of function schemas."""
+    m = re.search(r"<tools>\s*(\[.*?\])\s*</tools>", system_text or "", re.S)
+    if not m:
+        return []
+    try:
+        tools = json.loads(m.group(1))
+    except Exception:
+        return []
+    return tools if isinstance(tools, list) else []
+
+
+def hermes_row_to_example(row):
+    msgs, tools = [], []
+    for turn in row.get("conversations", []):
+        role, val = turn.get("from"), turn.get("value", "") or ""
+        if role == "system":
+            tools = parse_hermes_tools(val)
+            msgs.append({"role": "system", "content": _TOOL_SYS_EN})
+        elif role == "human":
+            msgs.append({"role": "user", "content": _trunc(val, 900)})
+        elif role == "gpt":
+            calls = []
+            for blob in re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
+                                   val, re.S):
+                try:
+                    o = json.loads(blob)
+                    calls.append({"type": "function", "function": {
+                        "name": _sanitize_tool_name(o.get("name")),
+                        "arguments": o.get("arguments", {})}})
+                except Exception:
+                    pass
+            text = re.sub(r"<tool_call>.*?</tool_call>", "", val,
+                          flags=re.S).strip()
+            msg = {"role": "assistant", "content": _trunc(text, 800)}
+            if calls:
+                msg["tool_calls"] = calls
+            msgs.append(msg)
+        elif role == "tool":
+            inner = re.sub(r"</?tool_response>", "", val).strip()
+            msgs.append({"role": "tool", "content": _trunc(inner, 600)})
+    if not tools or not any(m.get("tool_calls") for m in msgs):
+        return None
+    tools = _keep_used_tools(tools, msgs)
+    if not _example_fits(msgs, tools):
+        return None
+    return {"messages": msgs, "tools": tools, "source": "hermes_tool_en"}
+
+
+def load_hermes(cap=1200, seed=42):
+    """NousResearch/hermes-function-calling-v1 (Apache-2.0)."""
+    from datasets import load_dataset
+    out = []
+    for cfg, quota in (("func_calling", 800),
+                       ("func_calling_singleturn", 400)):
+        ds = load_dataset("NousResearch/hermes-function-calling-v1", cfg,
+                          split="train", streaming=True).shuffle(
+                              seed=seed, buffer_size=5000)
+        got = 0
+        for row in ds:
+            ex = hermes_row_to_example(row)
+            if ex:
+                out.append(ex)
+                got += 1
+                if got >= quota or len(out) >= cap:
+                    break
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_toolace_tools(system_text):
+    m = re.search(r"\[\s*\{.*\}\s*\]", system_text or "", re.S)
+    if not m:
+        return []
+    try:
+        tools = json.loads(m.group(0))
+    except Exception:
+        return []
+    return tools if isinstance(tools, list) else []
+
+
+def _toolace_calls(text, known_names):
+    """Parse [Name(arg=value), ...]; names may contain spaces, so match
+    against the known function names instead of Python syntax alone."""
+    text = (text or "").strip()
+    if not (text.startswith("[") and "(" in text):
+        return []
+    calls = []
+    # Split top-level calls: Name( ... ) separated by commas at depth 0.
+    body = text[1:-1] if text.endswith("]") else text[1:]
+    parts, depth, start, in_str, quote = [], 0, 0, False, ""
+    for i, ch in enumerate(body):
+        if in_str:
+            if ch == quote and body[i - 1] != "\\":
+                in_str = False
+        elif ch in "\"'":
+            in_str, quote = True, ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+    parts.append(body[start:])
+    for part in parts:
+        part = part.strip()
+        m = re.match(r"(.+?)\((.*)\)\s*$", part, re.S)
+        if not m:
+            continue
+        raw_name, arg_src = m.group(1).strip(), m.group(2).strip()
+        if known_names and raw_name not in known_names:
+            continue
+        args = {}
+        if arg_src:
+            try:
+                tree = _ast.parse(f"f({arg_src})", mode="eval")
+                for kw in tree.body.keywords:
+                    try:
+                        args[kw.arg] = _ast.literal_eval(kw.value)
+                    except Exception:
+                        args[kw.arg] = _ast.unparse(kw.value)
+            except Exception:
+                continue
+        calls.append({"type": "function", "function": {
+            "name": _sanitize_tool_name(raw_name), "arguments": args}})
+    return calls
+
+
+def toolace_row_to_example(row):
+    tools = parse_toolace_tools(row.get("system", ""))
+    if not tools:
+        return None
+    known = {str((t.get("function", t) or {}).get("name"))
+             for t in tools if isinstance(t, dict)}
+    msgs = [{"role": "system", "content": _TOOL_SYS_EN}]
+    for turn in row.get("conversations", []):
+        role, val = turn.get("from"), turn.get("value", "") or ""
+        if role == "user":
+            if len(msgs) > 1:
+                break  # keep only the first exchange; fits seq len
+            msgs.append({"role": "user", "content": _trunc(val, 700)})
+        elif role == "assistant":
+            calls = _toolace_calls(val, known)
+            msg = {"role": "assistant",
+                   "content": "" if calls else _trunc(val, 700)}
+            if calls:
+                msg["tool_calls"] = calls
+            msgs.append(msg)
+            if not calls and any(m.get("tool_calls") for m in msgs):
+                break  # final answer after tool result: done
+        elif role == "tool":
+            msgs.append({"role": "tool", "content": _trunc(val, 600)})
+    if not any(m.get("tool_calls") for m in msgs):
+        return None
+    tools = _keep_used_tools(tools, msgs)
+    if not _example_fits(msgs, tools):
+        return None
+    return {"messages": msgs, "tools": tools, "source": "toolace_en"}
+
+
+def load_toolace(cap=700, seed=42):
+    """Team-ACE/ToolACE (Apache-2.0)."""
+    from datasets import load_dataset
+    ds = load_dataset("Team-ACE/ToolACE", split="train",
+                      streaming=True).shuffle(seed=seed, buffer_size=5000)
+    out = []
+    for row in ds:
+        ex = toolace_row_to_example(row)
+        if ex:
+            out.append(ex)
+            if len(out) >= cap:
+                break
+    return out
+
 if __name__ == "__main__":
     ex = make_persian_tool_examples(1000)
     assert len(ex) == 1000 and TOTAL_CAP == 11140
@@ -247,4 +581,9 @@ if __name__ == "__main__":
     assert score_tool_case(sample, "get_weather", {"city": "تهران"})["pass"]
     assert score_tool_case("جواب مستقیم", None)["pass"]
     assert score_numeric("قدم‌به‌قدم ... پس جواب 56 است", 56)["pass"]
+    assert is_aya_persian({"language": "Iranian Persian", "language_code": "pes"})
+    assert list(parse_jibay_text("<[role_user]>\nسلام دنیا\n<[role_user_end]>\n"
+                                 "<[role_assistant]>\nسلام!\n<[role_assistant_end]>"))
+    assert parse_hermes_tools('<tools>[{"type": "function", "function": '
+                              '{"name": "f"}}]</tools>')
     print("OK", len(ex), TOTAL_CAP)
